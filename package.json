@@ -1,0 +1,17 @@
+{
+  "name": "tri-tier-netdisk",
+  "version": "1.0.0",
+  "private": true,
+  "description": "三级队列网盘：前端离线队列 + 远程本地数据后端 + 本机云端中继队列",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "start:local": "node server.js",
+    "smoke": "node scripts/smoke-test.js",
+    "backup": "node scripts/backup.js export",
+    "restore": "node scripts/backup.js restore"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -87,10 +87,10 @@ node server.js
 - **磁力链接**：依赖 `webtorrent`，仅需在本机安装一次（不入库，`.gitignore` 已忽略 `tools/`）：
 
 ```powershell
-npm install --prefix tools/bt webtorrent
+npm install --prefix tools/bt webtorrent@1.9.7 --ignore-scripts
 ```
 
-  未安装时提交磁力任务会在任务列表中给出明确提示，不影响其它功能。云端部署包不包含也不依赖该组件（云端只中继任务，下载始终由本机后端执行）。也可用环境变量 `NETDISK_WEBTORRENT_PATH` 指定已安装的 webtorrent 目录。
+  说明：新版 webtorrent 2.x 依赖原生模块 `node-datachannel`，其预编译二进制下载在国内网络常被阻断；1.9.7 为纯 JavaScript 实现，安装即用。未安装时提交磁力任务会在任务列表中给出明确提示，不影响其它功能。云端部署包不包含也不依赖该组件（云端只中继任务，下载始终由本机后端执行）。也可用环境变量 `NETDISK_WEBTORRENT_PATH` 指定已安装的 webtorrent 目录。磁力下载实际可用性取决于资源做种情况与所在网络对 DHT / 跟踪器的连通性。
 - 任务状态保存在 `data/downloads.json`，临时文件在 `data/downloads/tmp`（完成或取消后清理）；服务重启时未完成任务会自动重新排队。
 - 并发下载数为 2，任务记录最多保留 50 条。
 

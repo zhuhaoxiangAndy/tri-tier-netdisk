@@ -18,10 +18,11 @@
       </div>
       <div class="brand-text">
         <h1>TriDrive</h1>
-        <p>三级队列网盘 · 前端 · 远程本地 · 本机云端</p>
+        <p>三级队列网盘 · 本地数据 · 在线编辑与预览</p>
       </div>
     </div>
     <div class="top-actions">
+      <span id="storageChip" class="chip">—</span>
       <span id="modeChip" class="chip">连接中…</span>
       <button id="keyBtn" class="btn ghost small" type="button">访问口令</button>
     </div>
@@ -32,25 +33,59 @@
       <div id="dropzone" class="dropzone" tabindex="0">
         <input type="file" id="fileInput" multiple hidden>
         <div class="dz-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+          <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
         </div>
         <div class="dz-text">
           <strong>拖拽文件到此处上传</strong>
-          <span>或点击选择文件 · 支持多文件 · 离线时自动进入前端队列等待重试</span>
+          <span id="dzHint">上传到：全部文件 · 或点击选择文件</span>
         </div>
         <button id="pickBtn" class="btn primary" type="button">选择文件</button>
       </div>
 
       <div class="card file-card">
-        <div class="card-head">
-          <div class="card-title">
-            <h2>我的文件</h2>
-            <span id="fileSummary" class="muted">—</span>
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <button id="viewFilesBtn" class="btn ghost small active" type="button">文件</button>
+            <button id="viewTrashBtn" class="btn ghost small" type="button">回收站</button>
+            <span class="toolbar-sep"></span>
+            <button id="newFolderBtn" class="btn ghost small" type="button">新建文件夹</button>
+            <button id="newTextBtn" class="btn ghost small" type="button">新建文本</button>
           </div>
-          <div class="search">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-            <input id="searchInput" type="search" placeholder="搜索文件名…" autocomplete="off">
+          <div class="toolbar-right">
+            <div class="search">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input id="searchInput" type="search" placeholder="搜索当前目录…" autocomplete="off">
+            </div>
+            <select id="sortBy" class="select" title="排序方式">
+              <option value="name">按名称</option>
+              <option value="size">按大小</option>
+              <option value="time">按时间</option>
+            </select>
+            <button id="sortDirBtn" class="btn ghost small" type="button" title="切换升序 / 降序">升序</button>
           </div>
+        </div>
+
+        <div class="pathbar">
+          <div id="breadcrumb" class="breadcrumb"></div>
+          <button id="emptyTrashBtn" class="btn ghost small danger hidden" type="button">清空回收站</button>
+        </div>
+
+        <div id="batchBar" class="batch-bar hidden">
+          <span id="batchCount">已选 0 项</span>
+          <div class="batch-actions">
+            <button id="batchDownload" class="btn ghost small" type="button">下载</button>
+            <button id="batchMove" class="btn ghost small" type="button">移动</button>
+            <button id="batchDelete" class="btn ghost small danger" type="button">删除</button>
+            <button id="batchClear" class="btn ghost small" type="button">取消选择</button>
+          </div>
+        </div>
+
+        <div class="list-head">
+          <label class="chk"><input type="checkbox" id="selectAll"><span class="box"></span></label>
+          <span class="col-name" id="colName">名称</span>
+          <span class="col-size">大小</span>
+          <span class="col-time" id="colTime">修改时间</span>
+          <span class="col-ops">操作</span>
         </div>
         <div id="fileList" class="file-list"></div>
       </div>
@@ -65,8 +100,10 @@
         <div id="queuePanel" class="queue-panel"></div>
       </div>
       <div class="card tips-card">
-        <h3>数据落在哪里？</h3>
-        <p>文件本体与索引保存在你本机的 <code>data/</code> 目录，整个目录复制即可迁移复用。云端部署实例只提供公网入口和中继队列，不持久保存文件。</p>
+        <h3>本机存储</h3>
+        <div id="storageBody" class="storage-body">
+          <span>数据目录：data/（本机）</span>
+        </div>
       </div>
     </aside>
   </main>
@@ -87,11 +124,47 @@
     </div>
   </div>
 
+  <!-- 文本编辑器弹窗 -->
+  <div id="editorOverlay" class="overlay hidden">
+    <div class="modal editor-modal">
+      <div class="editor-head">
+        <div class="editor-title">
+          <h3 id="editorTitle">文本编辑器</h3>
+          <span id="editorHint" class="muted">支持 Ctrl+S 保存，Tab 缩进两格</span>
+        </div>
+        <input id="editorName" type="text" maxlength="180" placeholder="文件名，例如 笔记.txt" autocomplete="off">
+      </div>
+      <textarea id="editorArea" class="editor-area" spellcheck="false" placeholder="在这里输入文本内容…"></textarea>
+      <div class="editor-foot">
+        <span id="editorStatus" class="muted">0 行 · 0 字符</span>
+        <div class="editor-actions">
+          <button id="editorCancel" class="btn ghost" type="button">取消</button>
+          <button id="editorSave" class="btn primary" type="button">保存到网盘</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 在线预览弹窗 -->
+  <div id="previewOverlay" class="overlay hidden">
+    <div class="modal preview-modal">
+      <div class="preview-head">
+        <h3 id="previewTitle">预览</h3>
+        <div class="preview-actions">
+          <button id="previewEdit" class="btn ghost small hidden" type="button">编辑文本</button>
+          <button id="previewDownload" class="btn ghost small" type="button">下载</button>
+          <button id="previewClose" class="btn primary small" type="button">关闭</button>
+        </div>
+      </div>
+      <div id="previewBody" class="preview-body"></div>
+    </div>
+  </div>
+
   <!-- 重命名弹窗 -->
   <div id="renameOverlay" class="overlay hidden">
     <div class="modal">
-      <h3>重命名</h3>
-      <input id="renameInput" type="text" maxlength="180" placeholder="新的文件名" autocomplete="off">
+      <h3 id="renameTitle">重命名</h3>
+      <input id="renameInput" type="text" maxlength="180" placeholder="新的名称" autocomplete="off">
       <div class="modal-actions">
         <button id="renameCancel" class="btn ghost" type="button">取消</button>
         <button id="renameSave" class="btn primary" type="button">保存</button>
@@ -99,14 +172,40 @@
     </div>
   </div>
 
-  <!-- 删除确认弹窗 -->
+  <!-- 新建文件夹弹窗 -->
+  <div id="mkdirOverlay" class="overlay hidden">
+    <div class="modal">
+      <h3>新建文件夹</h3>
+      <p class="modal-sub" id="mkdirSub">将创建在当前目录中。</p>
+      <input id="mkdirInput" type="text" maxlength="180" placeholder="文件夹名称" autocomplete="off">
+      <div class="modal-actions">
+        <button id="mkdirCancel" class="btn ghost" type="button">取消</button>
+        <button id="mkdirSave" class="btn primary" type="button">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 移动到文件夹弹窗 -->
+  <div id="moveOverlay" class="overlay hidden">
+    <div class="modal">
+      <h3>移动到…</h3>
+      <p class="modal-sub" id="moveSub">选择目标文件夹：</p>
+      <div id="moveList" class="folder-picker"></div>
+      <div class="modal-actions">
+        <button id="moveCancel" class="btn ghost" type="button">取消</button>
+        <button id="moveConfirm" class="btn primary" type="button">移动到此处</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 通用确认弹窗 -->
   <div id="confirmOverlay" class="overlay hidden">
     <div class="modal">
-      <h3>删除文件</h3>
-      <p class="modal-sub">确定要删除 <strong id="deleteName"></strong> 吗？该操作会把文件从本机数据目录移除。</p>
+      <h3 id="confirmTitle">确认</h3>
+      <p class="modal-sub" id="confirmMessage"></p>
       <div class="modal-actions">
-        <button id="deleteCancel" class="btn ghost" type="button">取消</button>
-        <button id="deleteConfirm" class="btn danger-solid" type="button">确认删除</button>
+        <button id="confirmCancel" class="btn ghost" type="button">取消</button>
+        <button id="confirmOk" class="btn danger-solid" type="button">确认</button>
       </div>
     </div>
   </div>

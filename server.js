@@ -17,9 +17,9 @@ const HOST = '0.0.0.0';
 let ACCESS_KEY = process.env.NETDISK_CLOUD_KEY || process.env.NETDISK_TOKEN || '';
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const LOCAL_CONFIG_FILE = path.join(__dirname, 'local.config.json');
-const VALID_OPS = new Set(['list', 'upload', 'download', 'rename', 'delete']);
+const VALID_OPS = new Set(['list', 'upload', 'download', 'rename', 'delete', 'mkdir', 'move', 'saveText', 'restore', 'purge', 'emptyTrash']);
 const OP_ID_RE = /^[a-zA-Z0-9-]{8,80}$/;
-const MAX_JSON_BODY = 64 * 1024;
+const MAX_JSON_BODY = 2 * 1024 * 1024;
 
 const MIME_BY_EXT = {
   '.html': 'text/html; charset=utf-8',
@@ -50,7 +50,7 @@ function httpError(status, code, message) {
 function setCors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-netdisk-key, x-op, x-op-id, x-file-name, x-file-type');
+  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-netdisk-key, x-op, x-op-id, x-file-name, x-file-type, x-parent-id');
   res.setHeader('Access-Control-Expose-Headers', 'content-length, content-disposition');
 }
 
@@ -254,6 +254,8 @@ async function handleApi(req, res, url) {
     if (op === 'upload') {
       const name = decodeHeader(req.headers['x-file-name']) || '未命名文件';
       const mime = decodeHeader(req.headers['x-file-type']) || 'application/octet-stream';
+      const rawParent = String(req.headers['x-parent-id'] || '');
+      const parentId = OP_ID_RE.test(rawParent) ? rawParent : null;
       if (MODE === 'local') {
         const existing = queue.view(opId);
         if (existing) {
@@ -263,7 +265,7 @@ async function handleApi(req, res, url) {
         }
         const inputFile = path.join(store.incomingDir, `${opId}.upload`);
         const size = await streamToFile(req, inputFile, 0);
-        queue.enqueue({ id: opId, op, payload: { name, mime, size }, inputFile });
+        queue.enqueue({ id: opId, op, payload: { name, mime, size, parentId }, inputFile });
       } else {
         if (relay.has(opId)) {
           req.resume();
@@ -272,7 +274,7 @@ async function handleApi(req, res, url) {
         }
         const inputFile = relay.inputBlobPath(opId);
         const size = await streamToFile(req, inputFile, relay.maxUploadBytes);
-        relay.registerJob({ id: opId, op, payload: { name, mime, size }, hasInput: true });
+        relay.registerJob({ id: opId, op, payload: { name, mime, size, parentId }, hasInput: true });
       }
       sendJson(res, 200, { ok: true, job: { id: opId, status: 'pending' } });
       return;
@@ -321,7 +323,7 @@ async function handleApi(req, res, url) {
     }
     if (MODE === 'local') {
       const file = store.get(id);
-      if (!file) {
+      if (!file || file.trashedAt) {
         sendError(res, 404, 'NOT_FOUND', '文件不存在或已被删除');
         return;
       }

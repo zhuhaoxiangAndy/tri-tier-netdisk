@@ -4,8 +4,8 @@
  * 冒烟验证脚本（可复现）：
  *   node scripts/smoke-test.js
  * 覆盖两个场景：
- *   A. 本机直连模式：上传 / 列表 / 下载 / 重命名 / 删除 + 鉴权 + 落盘校验
- *   B. 云端中继 + 本机桥接模式：离线入云端队列、本机上线自动领取、三级队列端到端
+ *   A. 本机直连模式：文件夹、上传、在线文本保存/修改、列表统计、移动、下载、回收站（删除/还原/彻底删除/清空）+ 鉴权
+ *   B. 云端中继 + 本机桥接模式：离线入云端队列、本机上线自动领取、文件夹与文本编辑经中继端到端
  */
 
 const { spawn } = require('node:child_process');
@@ -59,6 +59,7 @@ async function postOp(port, { opId, op, payload, body }) {
     headers['content-type'] = 'application/octet-stream';
     headers['x-file-name'] = encodeURIComponent(payload.name);
     headers['x-file-type'] = encodeURIComponent(payload.mime || 'application/octet-stream');
+    if (payload.parentId) headers['x-parent-id'] = payload.parentId;
     reqBody = body;
   } else {
     headers['content-type'] = 'application/json';
@@ -87,6 +88,24 @@ async function waitOp(port, opId, timeoutMs = 30000) {
   }
 }
 
+async function runOp(port, opId, op, payload, body) {
+  await postOp(port, { opId, op, payload, body });
+  return waitOp(port, opId);
+}
+
+async function fetchJson(url) {
+  const res = await fetch(url, { headers: { 'x-netdisk-key': KEY } });
+  return res.json();
+}
+
+async function readDb(dataDir) {
+  return JSON.parse(await fsp.readFile(path.join(dataDir, 'db.json'), 'utf8'));
+}
+
+function exists(filePath) {
+  return fsp.access(filePath).then(() => true).catch(() => false);
+}
+
 async function testLocalDirect() {
   const dataDir = path.join(TMP_BASE, 'local-data');
   const port = 18787;
@@ -105,40 +124,80 @@ async function testLocalDirect() {
     const unauth = await fetch(`${base(port)}/api/status`);
     assert(unauth.status === 401, '本机模式：未携带口令访问返回 401');
 
+    // 新建文件夹
+    const folderId = `local-mk-${Date.now()}`;
+    const mkJob = await runOp(port, folderId, 'mkdir', { name: '工作文档', parentId: null });
+    assert(mkJob.status === 'done' && mkJob.result.item.kind === 'folder', '本机直连：新建文件夹成功');
+    const subId = `local-mk2-${Date.now()}`;
+    await runOp(port, subId, 'mkdir', { name: '子目录', parentId: folderId });
+
+    // 上传到文件夹
     const content = Buffer.from('你好，三级队列网盘！local direct mode test data\n'.repeat(20), 'utf8');
     const upId = `local-up-${Date.now()}`;
-    await postOp(port, { opId: upId, op: 'upload', payload: { name: '测试文档.txt', mime: 'text/plain' }, body: content });
-    const upJob = await waitOp(port, upId);
-    assert(upJob.status === 'done' && upJob.result.file.size === content.length, '本机直连：上传任务完成，文件大小一致');
-
-    const db = JSON.parse(await fsp.readFile(path.join(dataDir, 'db.json'), 'utf8'));
-    assert(db.files.some((f) => f.id === upId && f.name === '测试文档.txt'), '本机直连：索引写入本机 data/db.json');
+    const upJob = await runOp(port, upId, 'upload', { name: '测试文档.txt', mime: 'text/plain', parentId: folderId }, content);
+    assert(upJob.status === 'done' && upJob.result.item.size === content.length, '本机直连：上传任务完成，文件大小一致');
+    assert(upJob.result.item.parentId === folderId, '本机直连：上传文件归属所选文件夹');
+    const db = await readDb(dataDir);
+    assert(db.version === 2 && db.files.some((f) => f.id === upId && f.parentId === folderId), '本机直连：索引写入本机 data/db.json（v2）');
     const stored = await fsp.readFile(path.join(dataDir, 'blobs', upId));
     assert(stored.equals(content), '本机直连：文件本体写入本机 data/blobs 且内容一致');
 
-    const listId = `local-list-${Date.now()}`;
-    await postOp(port, { opId: listId, op: 'list' });
-    const listJob = await waitOp(port, listId);
-    assert(listJob.status === 'done' && listJob.result.files.length === 1, '本机直连：列表返回 1 个文件');
+    // 在线文本：新建 + 修改
+    const textId = `local-tx-${Date.now()}`;
+    const txNew = await runOp(port, textId, 'saveText', { name: '笔记.txt', parentId: folderId, content: '第一版内容\nhello' });
+    const expectBytes1 = Buffer.byteLength('第一版内容\nhello', 'utf8');
+    assert(txNew.status === 'done' && txNew.result.item.size === expectBytes1, '本机直连：在线新建文本保存成功');
+    const txEdit = await runOp(port, `local-txe-${Date.now()}`, 'saveText', { id: textId, name: '笔记-修改.txt', parentId: folderId, content: '第二版内容，已通过编辑器覆盖保存。' });
+    const storedText = await fsp.readFile(path.join(dataDir, 'blobs', textId), 'utf8');
+    assert(txEdit.status === 'done' && txEdit.result.item.name === '笔记-修改.txt' && storedText === '第二版内容，已通过编辑器覆盖保存。', '本机直连：在线编辑覆盖已有文本成功');
 
-    const dlId = `local-dl-${Date.now()}`;
-    await postOp(port, { opId: dlId, op: 'download', payload: { id: upId } });
-    const dlJob = await waitOp(port, dlId);
+    // 列表与统计
+    const listJob = await runOp(port, `local-list-${Date.now()}`, 'list', {});
+    assert(listJob.status === 'done' && listJob.result.files.length === 4, '本机直连：列表返回 2 个文件夹 + 2 个文件');
+    assert(listJob.result.stats.folders === 2 && listJob.result.stats.files === 2 && listJob.result.stats.bytes === content.length + txEdit.result.item.size, '本机直连：容量与数量统计正确');
+
+    // 移动：文件移到根目录；文件夹移动到自身子目录应被拒绝
+    const mvJob = await runOp(port, `local-mv-${Date.now()}`, 'move', { ids: [upId], targetId: null });
+    assert(mvJob.status === 'done' && mvJob.result.moved[0].parentId === null, '本机直连：移动文件到根目录成功');
+    const badMove = await runOp(port, `local-mvb-${Date.now()}`, 'move', { ids: [folderId], targetId: subId });
+    assert(badMove.status === 'failed' && badMove.error.code === 'BAD_TARGET', '本机直连：拒绝把文件夹移动到自身子目录');
+
+    // 下载
+    const dlJob = await runOp(port, `local-dl-${Date.now()}`, 'download', { id: upId });
     assert(dlJob.status === 'done' && dlJob.blobId === upId, '本机直连：下载任务完成并给出文件标识');
     const dlRes = await fetch(`${base(port)}/api/blobs/${dlJob.blobId}`, { headers: { 'x-netdisk-key': KEY } });
     const dlBuf = Buffer.from(await dlRes.arrayBuffer());
     assert(dlRes.ok && dlBuf.equals(content), '本机直连：下载内容与原文件一致');
 
-    const rnId = `local-rn-${Date.now()}`;
-    await postOp(port, { opId: rnId, op: 'rename', payload: { id: upId, name: '重命名后.txt' } });
-    const rnJob = await waitOp(port, rnId);
-    assert(rnJob.status === 'done' && rnJob.result.file.name === '重命名后.txt', '本机直连：重命名成功');
+    // 回收站：删除 → 还原 → 删除文件夹 → 还原子树 → 彻底删除
+    const del1 = await runOp(port, `local-del-${Date.now()}`, 'delete', { id: upId });
+    const afterDel = await readDb(dataDir);
+    assert(del1.status === 'done' && afterDel.files.find((f) => f.id === upId).trashedAt, '本机直连：删除进入回收站（记录保留删除时间）');
+    assert(await exists(path.join(dataDir, 'blobs', upId)), '本机直连：回收站中的文件本体仍保留');
+    const restore1 = await runOp(port, `local-rs-${Date.now()}`, 'restore', { id: upId });
+    assert(restore1.status === 'done' && !(await readDb(dataDir)).files.find((f) => f.id === upId).trashedAt, '本机直连：回收站还原成功');
 
-    const delId = `local-del-${Date.now()}`;
-    await postOp(port, { opId: delId, op: 'delete', payload: { id: upId } });
-    const delJob = await waitOp(port, delId);
-    const dbAfter = JSON.parse(await fsp.readFile(path.join(dataDir, 'db.json'), 'utf8'));
-    assert(delJob.status === 'done' && dbAfter.files.length === 0, '本机直连：删除成功且索引清空');
+    const delFolder = await runOp(port, `local-delf-${Date.now()}`, 'delete', { id: folderId });
+    let dbNow = await readDb(dataDir);
+    assert(delFolder.status === 'done' && delFolder.result.trashed === 3, '本机直连：删除文件夹连带子目录与文本进入回收站（共 3 项）');
+    assert(dbNow.files.filter((f) => f.trashedAt).length === 3, '本机直连：子级记录全部标记为已删除');
+
+    const restoreFolder = await runOp(port, `local-rsf-${Date.now()}`, 'restore', { id: folderId });
+    dbNow = await readDb(dataDir);
+    assert(restoreFolder.status === 'done' && dbNow.files.filter((f) => f.trashedAt).length === 0, '本机直连：还原文件夹连带子树全部恢复');
+
+    await runOp(port, `local-delf2-${Date.now()}`, 'delete', { id: folderId });
+    const purgeJob = await runOp(port, `local-pg-${Date.now()}`, 'purge', { id: folderId });
+    dbNow = await readDb(dataDir);
+    assert(purgeJob.status === 'done' && purgeJob.result.purged === 3 && !dbNow.files.some((f) => [folderId, subId, textId].includes(f.id)), '本机直连：彻底删除文件夹移除整棵子树记录');
+    assert(!(await exists(path.join(dataDir, 'blobs', textId))), '本机直连：彻底删除后文本文件本体已从磁盘移除');
+
+    // 清空回收站
+    await runOp(port, `local-del3-${Date.now()}`, 'delete', { id: upId });
+    const emptyJob = await runOp(port, `local-empty-${Date.now()}`, 'emptyTrash', {});
+    dbNow = await readDb(dataDir);
+    assert(emptyJob.status === 'done' && emptyJob.result.purged === 1 && dbNow.files.length === 0, '本机直连：清空回收站后数据目录为空');
+    assert(!(await exists(path.join(dataDir, 'blobs', upId))), '本机直连：清空回收站后文件本体已移除');
   } finally {
     child.kill();
   }
@@ -169,8 +228,8 @@ async function testCloudBridge() {
     const qId = `cloud-q-${Date.now()}`;
     await postOp(cloudPort, { opId: qId, op: 'list' });
     await sleep(400);
-    const pendingJob = (await (await fetch(`${base(cloudPort)}/api/ops/${qId}`, { headers: { 'x-netdisk-key': KEY } })).json()).job;
-    const cloudStatus = await (await fetch(`${base(cloudPort)}/api/status`, { headers: { 'x-netdisk-key': KEY } })).json();
+    const pendingJob = (await fetchJson(`${base(cloudPort)}/api/ops/${qId}`)).job;
+    const cloudStatus = await fetchJson(`${base(cloudPort)}/api/status`);
     assert(
       pendingJob.status === 'pending' && cloudStatus.queues.cloud.pending >= 1 && cloudStatus.queues.agent.connected === false,
       '云端中继：本机后端离线时任务进入云端队列等待'
@@ -191,43 +250,56 @@ async function testCloudBridge() {
     const drained = await waitOp(cloudPort, qId, 30000);
     assert(drained.status === 'done' && Array.isArray(drained.result.files), '云端中继：本机后端上线后自动领取并完成云端队列任务');
 
-    // 3. 通过云端上传 → 落在本机 data 目录
+    // 3. 通过云端建文件夹并上传到文件夹
+    const folderId = `cloud-mk-${Date.now()}`;
+    const mkJob = await runOp(cloudPort, folderId, 'mkdir', { name: '云端文件夹', parentId: null });
+    assert(mkJob.status === 'done' && mkJob.result.item.kind === 'folder', '云端中继：新建文件夹经本机后端完成');
+
     const content = Buffer.from('三级队列网盘：前端 → 云端中继 → 本机数据后端\n'.repeat(30), 'utf8');
     const upId = `cloud-up-${Date.now()}`;
-    await postOp(cloudPort, { opId: upId, op: 'upload', payload: { name: '云端上传.txt', mime: 'text/plain' }, body: content });
-    const upJob = await waitOp(cloudPort, upId, 30000);
-    assert(upJob.status === 'done' && upJob.result.file.size === content.length, '云端中继：上传任务经本机后端完成');
+    const upJob = await runOp(cloudPort, upId, 'upload', { name: '云端上传.txt', mime: 'text/plain', parentId: folderId }, content);
+    assert(upJob.status === 'done' && upJob.result.item.size === content.length && upJob.result.item.parentId === folderId, '云端中继：上传到指定文件夹经本机后端完成');
     const stored = await fsp.readFile(path.join(dataDir, 'blobs', upId));
     assert(stored.equals(content), '云端中继：文件本体最终落在本机 data/blobs');
-    const db = JSON.parse(await fsp.readFile(path.join(dataDir, 'db.json'), 'utf8'));
-    assert(db.files.some((f) => f.id === upId), '云端中继：文件索引落在本机 data/db.json');
+    const db = await readDb(dataDir);
+    assert(db.files.some((f) => f.id === upId && f.parentId === folderId), '云端中继：文件索引落在本机 data/db.json');
 
-    // 4. 下载
-    const dlId = `cloud-dl-${Date.now()}`;
-    await postOp(cloudPort, { opId: dlId, op: 'download', payload: { id: upId } });
-    const dlJob = await waitOp(cloudPort, dlId, 30000);
+    // 4. 在线文本编辑器保存（经中继）
+    const textId = `cloud-tx-${Date.now()}`;
+    const txJob = await runOp(cloudPort, textId, 'saveText', { name: '云端笔记.txt', parentId: folderId, content: '通过云端中继写入本机文本文件。' });
+    const storedText = await fsp.readFile(path.join(dataDir, 'blobs', textId), 'utf8');
+    assert(txJob.status === 'done' && storedText === '通过云端中继写入本机文本文件。', '云端中继：在线文本保存经本机后端落盘');
+
+    // 5. 下载
+    const dlJob = await runOp(cloudPort, `cloud-dl-${Date.now()}`, 'download', { id: upId });
     assert(dlJob.status === 'done' && Boolean(dlJob.blobId), '云端中继：下载任务完成并生成结果文件');
     const dlRes = await fetch(`${base(cloudPort)}/api/blobs/${dlJob.blobId}`, { headers: { 'x-netdisk-key': KEY } });
     const dlBuf = Buffer.from(await dlRes.arrayBuffer());
     assert(dlRes.ok && dlBuf.equals(content), '云端中继：从云端取回的下载内容与原文件一致');
 
-    // 5. 重命名 + 删除
-    const rnId = `cloud-rn-${Date.now()}`;
-    await postOp(cloudPort, { opId: rnId, op: 'rename', payload: { id: upId, name: '改名后.txt' } });
-    const rnJob = await waitOp(cloudPort, rnId, 30000);
-    assert(rnJob.status === 'done' && rnJob.result.file.name === '改名后.txt', '云端中继：重命名生效');
-    const delId = `cloud-del-${Date.now()}`;
-    await postOp(cloudPort, { opId: delId, op: 'delete', payload: { id: upId } });
-    const delJob = await waitOp(cloudPort, delId, 30000);
-    const dbAfter = JSON.parse(await fsp.readFile(path.join(dataDir, 'db.json'), 'utf8'));
-    assert(delJob.status === 'done' && dbAfter.files.length === 0, '云端中继：删除生效且本机索引清空');
+    // 6. 重命名 + 回收站（删除 / 还原 / 彻底删除）
+    const rnJob = await runOp(cloudPort, `cloud-rn-${Date.now()}`, 'rename', { id: upId, name: '改名后.txt' });
+    assert(rnJob.status === 'done' && rnJob.result.item.name === '改名后.txt', '云端中继：重命名生效');
 
-    // 6. 本机后端状态展示桥接信息
-    const localStatus = await (await fetch(`${base(localPort)}/api/status`, { headers: { 'x-netdisk-key': KEY } })).json();
+    const delJob = await runOp(cloudPort, `cloud-del-${Date.now()}`, 'delete', { id: upId });
+    let dbNow = await readDb(dataDir);
+    assert(delJob.status === 'done' && dbNow.files.find((f) => f.id === upId).trashedAt, '云端中继：删除进入本机回收站');
+    const restoreJob = await runOp(cloudPort, `cloud-rs-${Date.now()}`, 'restore', { id: upId });
+    dbNow = await readDb(dataDir);
+    assert(restoreJob.status === 'done' && !dbNow.files.find((f) => f.id === upId).trashedAt, '云端中继：从回收站还原成功');
+    await runOp(cloudPort, `cloud-del2-${Date.now()}`, 'delete', { id: upId });
+    const purgeJob = await runOp(cloudPort, `cloud-pg-${Date.now()}`, 'purge', { id: upId });
+    dbNow = await readDb(dataDir);
+    assert(purgeJob.status === 'done' && !dbNow.files.some((f) => f.id === upId), '云端中继：彻底删除生效且本机记录移除');
+    assert(!(await exists(path.join(dataDir, 'blobs', upId))), '云端中继：彻底删除后本机文件本体移除');
+
+    // 7. 本机后端状态展示桥接信息
+    const localStatus = await fetchJson(`${base(localPort)}/api/status`);
     assert(
       localStatus.mode === 'local' && localStatus.queues.cloud && localStatus.queues.cloud.connected === true,
       '本机后端：状态接口显示已连接云端中继'
     );
+    assert(localStatus.store.folders === 1 && localStatus.store.files === 1, '本机后端：统计信息反映剩余文件夹与文本文件');
   } finally {
     if (local) local.kill();
     cloud.kill();

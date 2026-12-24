@@ -29,6 +29,10 @@ const state = {
   editor: { mode: 'new', id: null, parentId: null },
   previewItem: null,
   confirmCb: null,
+  offlineTasks: [],
+  offlineDoneSeen: new Set(),
+  offlineTimer: null,
+  offlinePolling: false,
 };
 
 let previewUrl = null;
@@ -391,6 +395,36 @@ async function onOpDone(rec, job) {
       requestList();
       break;
 
+    case 'offlineAdd':
+      toast(`已加入离线下载：${result.task ? result.task.name : '任务'}`, 'info');
+      setTimeout(() => pollOffline(), 400);
+      break;
+
+    case 'offlineTasks': {
+      const tasks = Array.isArray(result.tasks) ? result.tasks : [];
+      state.offlineTasks = tasks;
+      let needList = false;
+      for (const t of tasks) {
+        if (t.status === 'done' && !state.offlineDoneSeen.has(t.id)) {
+          state.offlineDoneSeen.add(t.id);
+          needList = true;
+          toast(`离线下载完成：${t.name}`, 'ok');
+        }
+      }
+      if (needList) requestList();
+      renderOfflineTasks();
+      break;
+    }
+
+    case 'offlineCancel':
+      toast('离线下载任务已取消', 'ok');
+      setTimeout(() => pollOffline(), 300);
+      break;
+
+    case 'offlineRemove':
+      setTimeout(() => pollOffline(), 200);
+      break;
+
     default:
       break;
   }
@@ -598,6 +632,7 @@ function renderToolbar() {
   els.viewTrashBtn.classList.toggle('active', inTrash);
   els.newFolderBtn.classList.toggle('hidden', inTrash);
   els.newTextBtn.classList.toggle('hidden', inTrash);
+  els.offlineBtn.classList.toggle('hidden', inTrash);
   els.emptyTrashBtn.classList.toggle('hidden', !inTrash);
   els.emptyTrashBtn.disabled = state.trash.length === 0;
   els.colName.textContent = inTrash ? '名称（回收站）' : '名称';
@@ -1288,6 +1323,109 @@ function batchClear() {
   renderList();
 }
 
+/* ---------------- 离线下载 ---------------- */
+
+const OFFLINE_STATUS = {
+  queued: { text: '排队中', tone: 'idle' },
+  metadata: { text: '获取元数据', tone: 'warn' },
+  downloading: { text: '下载中', tone: 'warn' },
+  done: { text: '已完成', tone: 'ok' },
+  failed: { text: '失败', tone: 'bad' },
+  canceled: { text: '已取消', tone: 'idle' },
+};
+
+function openOffline() {
+  const target = state.view === 'files' ? pathLabel() : '全部文件';
+  els.offlineTarget.textContent = `支持 HTTP / HTTPS 直链与磁力链接（magnet:?xt=urn:btih:…），完成后自动保存到：${target}`;
+  els.offlineOverlay.classList.remove('hidden');
+  renderOfflineTasks();
+  pollOffline();
+  clearInterval(state.offlineTimer);
+  state.offlineTimer = setInterval(pollOffline, 2000);
+  setTimeout(() => els.offlineUrl.focus(), 60);
+}
+
+function closeOffline() {
+  clearInterval(state.offlineTimer);
+  state.offlineTimer = null;
+  els.offlineOverlay.classList.add('hidden');
+}
+
+async function pollOffline() {
+  if (!state.unlocked || state.offlinePolling) return;
+  if (!state.serverOnline) return;
+  if (els.offlineOverlay.classList.contains('hidden')) return;
+  state.offlinePolling = true;
+  setTimeout(() => { state.offlinePolling = false; }, 1200);
+  try {
+    await submitOp('offlineTasks', {}, null, { quiet: true });
+  } catch (err) {
+    state.offlinePolling = false;
+  }
+}
+
+async function addOfflineTask() {
+  const url = els.offlineUrl.value.trim();
+  if (!url) {
+    toast('请粘贴下载直链或磁力链接', 'error');
+    return;
+  }
+  const parentId = state.view === 'files' ? state.currentFolder : null;
+  els.offlineAddBtn.disabled = true;
+  try {
+    await submitOp('offlineAdd', { url, parentId });
+    els.offlineUrl.value = '';
+  } catch (err) {
+    toast((err && err.message) || '提交失败', 'error');
+  }
+  els.offlineAddBtn.disabled = false;
+}
+
+function renderOfflineTasks() {
+  const box = els.offlineTasks;
+  if (!box) return;
+  box.textContent = '';
+  const tasks = state.offlineTasks || [];
+  if (!tasks.length) {
+    box.appendChild(el('div', { class: 'offline-empty', text: '暂无离线下载任务' }));
+    return;
+  }
+  for (const t of tasks) {
+    const st = OFFLINE_STATUS[t.status] || { text: t.status, tone: 'idle' };
+    const pct = t.status === 'done' ? 100 : (t.percent || 0);
+    const metaParts = [];
+    if (t.total > 0) metaParts.push(`${formatBytes(t.bytes)} / ${formatBytes(t.total)}`);
+    else if (t.bytes > 0) metaParts.push(formatBytes(t.bytes));
+    if (t.speed > 0 && t.status === 'downloading') metaParts.push(`${formatBytes(t.speed)}/秒`);
+    if (t.kind === 'magnet') metaParts.push('磁力');
+    if (t.status === 'done' && t.fileId) metaParts.push('已存入网盘');
+    if (t.error) metaParts.push(t.error);
+    const active = ['queued', 'metadata', 'downloading'].includes(t.status);
+
+    const badge = el('span', { class: `q-badge ${st.tone}`, text: st.text });
+    const head = el('div', { class: 'offline-task-head' }, [
+      el('div', { class: 'offline-task-title' }, [
+        el('strong', { text: t.name || '下载任务', title: t.url }),
+        el('span', { class: 'offline-task-url', text: t.url, title: t.url }),
+      ]),
+      badge,
+    ]);
+    const track = el('div', { class: 'progress-track' }, [
+      el('div', { class: `progress-fill${t.status === 'failed' ? ' bad' : ''}`, style: `width:${Math.max(0, Math.min(100, pct))}%` }),
+    ]);
+    const actionBtn = el('button', { class: `btn ghost small${active ? ' danger' : ''}`, type: 'button', text: active ? '取消' : '移除' });
+    actionBtn.addEventListener('click', () => {
+      if (active) submitOp('offlineCancel', { id: t.id }, null, { quiet: true }).catch(() => {});
+      else submitOp('offlineRemove', { id: t.id }, null, { quiet: true }).catch(() => {});
+    });
+    const foot = el('div', { class: 'offline-task-foot' }, [
+      el('span', { class: 'offline-task-meta', text: metaParts.join(' · ') || '—' }),
+      actionBtn,
+    ]);
+    box.appendChild(el('div', { class: 'offline-task' }, [head, track, foot]));
+  }
+}
+
 /* ---------------- 启动流程 ---------------- */
 
 async function resume() {
@@ -1344,6 +1482,7 @@ function cacheEls() {
     'unlockOverlay', 'unlockInput', 'unlockError', 'unlockBtn', 'unlockCancel',
     'editorOverlay', 'editorTitle', 'editorHint', 'editorName', 'editorArea', 'editorStatus', 'editorCancel', 'editorSave',
     'previewOverlay', 'previewTitle', 'previewEdit', 'previewDownload', 'previewClose', 'previewBody',
+    'offlineBtn', 'offlineOverlay', 'offlineTarget', 'offlineUrl', 'offlineAddBtn', 'offlineRefresh', 'offlineTasks', 'offlineClose',
     'renameOverlay', 'renameTitle', 'renameInput', 'renameCancel', 'renameSave',
     'mkdirOverlay', 'mkdirSub', 'mkdirInput', 'mkdirCancel', 'mkdirSave',
     'moveOverlay', 'moveSub', 'moveList', 'moveCancel', 'moveConfirm',
@@ -1512,6 +1651,18 @@ function bindEvents() {
   els.confirmCancel.addEventListener('click', closeConfirm);
   els.confirmOk.addEventListener('click', runConfirm);
 
+  // 离线下载
+  els.offlineBtn.addEventListener('click', openOffline);
+  els.offlineClose.addEventListener('click', closeOffline);
+  els.offlineAddBtn.addEventListener('click', () => { addOfflineTask().catch(() => toast('提交失败', 'error')); });
+  els.offlineUrl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addOfflineTask().catch(() => toast('提交失败', 'error'));
+    }
+  });
+  els.offlineRefresh.addEventListener('click', () => pollOffline());
+
   // 网络状态
   window.addEventListener('online', () => {
     if (!state.unlocked) resume();
@@ -1531,6 +1682,7 @@ function bindEvents() {
     else if (!els.moveOverlay.classList.contains('hidden')) closeMove();
     else if (!els.renameOverlay.classList.contains('hidden')) closeRename();
     else if (!els.confirmOverlay.classList.contains('hidden')) closeConfirm();
+    else if (!els.offlineOverlay.classList.contains('hidden') && document.activeElement !== els.offlineUrl) closeOffline();
   });
 }
 

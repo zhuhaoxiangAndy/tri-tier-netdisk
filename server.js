@@ -10,6 +10,7 @@ const { LocalStore } = require('./lib/store');
 const { LocalQueue } = require('./lib/local-queue');
 const { CloudRelay } = require('./lib/cloud-relay');
 const { CloudBridge } = require('./lib/bridge');
+const { DownloadManager } = require('./lib/downloads');
 
 const MODE = String(process.env.NETDISK_MODE || 'local').toLowerCase() === 'cloud' ? 'cloud' : 'local';
 const PORT = Number(process.env.PORT) || (MODE === 'cloud' ? 8000 : 8787);
@@ -17,7 +18,7 @@ const HOST = '0.0.0.0';
 let ACCESS_KEY = process.env.NETDISK_CLOUD_KEY || process.env.NETDISK_TOKEN || '';
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const LOCAL_CONFIG_FILE = path.join(__dirname, 'local.config.json');
-const VALID_OPS = new Set(['list', 'upload', 'download', 'rename', 'delete', 'mkdir', 'move', 'saveText', 'restore', 'purge', 'emptyTrash']);
+const VALID_OPS = new Set(['list', 'upload', 'download', 'rename', 'delete', 'mkdir', 'move', 'saveText', 'restore', 'purge', 'emptyTrash', 'offlineAdd', 'offlineTasks', 'offlineCancel', 'offlineRemove']);
 const OP_ID_RE = /^[a-zA-Z0-9-]{8,80}$/;
 const MAX_JSON_BODY = 2 * 1024 * 1024;
 
@@ -476,6 +477,8 @@ async function main() {
     await store.init();
     queue = new LocalQueue({ file: path.join(dataDir, 'queue.json'), store });
     await queue.init();
+    store.downloads = new DownloadManager({ store, dir: path.join(dataDir, 'downloads') });
+    await store.downloads.init();
     if (cloudUrl) {
       bridge = new CloudBridge({ cloudUrl, key: ACCESS_KEY, store });
       bridge.start();
@@ -505,6 +508,7 @@ async function main() {
   });
 
   const shutdown = () => {
+    if (store && store.downloads) store.downloads.stop();
     if (bridge) bridge.stop();
     if (relay) relay.stop();
     server.close(() => process.exit(0));

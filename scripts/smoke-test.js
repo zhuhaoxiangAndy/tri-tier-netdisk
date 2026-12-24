@@ -9,6 +9,7 @@
  */
 
 const { spawn } = require('node:child_process');
+const http = require('node:http');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -106,6 +107,35 @@ function exists(filePath) {
   return fsp.access(filePath).then(() => true).catch(() => false);
 }
 
+// 本地测试资源服务器：/file.txt 返回固定内容，/slow 挂起连接用于测试取消
+function startPayloadServer(payload) {
+  return new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/slow') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.write('x');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'content-length': String(payload.length) });
+      res.end(payload);
+    });
+    srv.listen(18999, '127.0.0.1', () => resolve(srv));
+  });
+}
+
+async function pollTask(port, taskId, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  let seq = 0;
+  for (;;) {
+    seq += 1;
+    const tj = await runOp(port, `odp-${taskId.slice(0, 8)}-${seq}-${Date.now()}`, 'offlineTasks', {});
+    const task = (tj.result.tasks || []).find((t) => t.id === taskId);
+    if (task && ['done', 'failed', 'canceled'].includes(task.status)) return task;
+    if (Date.now() > deadline) throw new Error(`等待离线任务超时：${taskId}（${task ? task.status : '不存在'}）`);
+    await sleep(200);
+  }
+}
+
 async function testLocalDirect() {
   const dataDir = path.join(TMP_BASE, 'local-data');
   const port = 18787;
@@ -198,6 +228,37 @@ async function testLocalDirect() {
     dbNow = await readDb(dataDir);
     assert(emptyJob.status === 'done' && emptyJob.result.purged === 1 && dbNow.files.length === 0, '本机直连：清空回收站后数据目录为空');
     assert(!(await exists(path.join(dataDir, 'blobs', upId))), '本机直连：清空回收站后文件本体已移除');
+
+    // 离线下载：HTTP 直链完成后入库；慢任务可取消；非法链接与非法磁力被拒绝
+    const payload = Buffer.from('离线下载测试内容 offline http payload\n'.repeat(50), 'utf8');
+    const payloadSrv = await startPayloadServer(payload);
+    try {
+      const addJob = await runOp(port, `local-od-${Date.now()}`, 'offlineAdd', { url: 'http://127.0.0.1:18999/file.txt', parentId: null });
+      assert(addJob.status === 'done' && addJob.result.task.kind === 'http', '本机直连：离线下载任务创建成功');
+      const doneTask = await pollTask(port, addJob.result.task.id);
+      assert(doneTask.status === 'done' && Boolean(doneTask.fileId), '本机直连：HTTP 离线下载完成');
+      const odRes = await fetch(`${base(port)}/api/blobs/${doneTask.fileId}`, { headers: { 'x-netdisk-key': KEY } });
+      assert(Buffer.from(await odRes.arrayBuffer()).equals(payload), '本机直连：离线下载文件内容与原资源一致');
+      const odList = await runOp(port, `local-odl-${Date.now()}`, 'list', {});
+      assert(odList.result.files.some((f) => f.id === doneTask.fileId && f.name === 'file.txt'), '本机直连：离线下载文件出现在网盘列表');
+
+      const slowAdd = await runOp(port, `local-ods-${Date.now()}`, 'offlineAdd', { url: 'http://127.0.0.1:18999/slow', parentId: null });
+      await sleep(400);
+      const cancelJob = await runOp(port, `local-odc-${Date.now()}`, 'offlineCancel', { id: slowAdd.result.task.id });
+      assert(cancelJob.status === 'done', '本机直连：离线下载任务取消成功');
+      const canceledTask = await pollTask(port, slowAdd.result.task.id);
+      assert(canceledTask.status === 'canceled', '本机直连：取消后任务状态为已取消');
+
+      const badUrl = await runOp(port, `local-odb-${Date.now()}`, 'offlineAdd', { url: 'ftp://example.com/x', parentId: null });
+      assert(badUrl.status === 'failed' && badUrl.error.code === 'BAD_URL', '本机直连：拒绝不支持的下载链接');
+      const badMagnet = await runOp(port, `local-odm-${Date.now()}`, 'offlineAdd', { url: 'magnet:?xt=urn:btih:zzzz', parentId: null });
+      assert(badMagnet.status === 'failed' && badMagnet.error.code === 'BAD_URL', '本机直连：拒绝非法磁力链接');
+
+      const rmJob = await runOp(port, `local-odr-${Date.now()}`, 'offlineRemove', { id: slowAdd.result.task.id });
+      assert(rmJob.status === 'done', '本机直连：移除已结束的离线任务成功');
+    } finally {
+      payloadSrv.close();
+    }
   } finally {
     child.kill();
   }
@@ -300,6 +361,20 @@ async function testCloudBridge() {
       '本机后端：状态接口显示已连接云端中继'
     );
     assert(localStatus.store.folders === 1 && localStatus.store.files === 1, '本机后端：统计信息反映剩余文件夹与文本文件');
+
+    // 8. 离线下载经云端中继：前端提交 → 云端队列 → 本机后端执行下载并入库
+    const payload = Buffer.from('云端离线下载测试 payload\n'.repeat(40), 'utf8');
+    const payloadSrv = await startPayloadServer(payload);
+    try {
+      const odAdd = await runOp(cloudPort, `cloud-od-${Date.now()}`, 'offlineAdd', { url: 'http://127.0.0.1:18999/file.txt', parentId: null });
+      assert(odAdd.status === 'done' && odAdd.result.task.kind === 'http', '云端中继：离线下载任务创建成功');
+      const odTask = await pollTask(cloudPort, odAdd.result.task.id, 25000);
+      assert(odTask.status === 'done' && Boolean(odTask.fileId), '云端中继：离线下载经本机后端完成');
+      const odBytes = await fsp.readFile(path.join(dataDir, 'blobs', odTask.fileId));
+      assert(odBytes.equals(payload), '云端中继：离线下载文件落在本机 data/blobs 且内容一致');
+    } finally {
+      payloadSrv.close();
+    }
   } finally {
     if (local) local.kill();
     cloud.kill();

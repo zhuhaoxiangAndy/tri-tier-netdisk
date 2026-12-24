@@ -14,8 +14,9 @@ const { CloudBridge } = require('./lib/bridge');
 const MODE = String(process.env.NETDISK_MODE || 'local').toLowerCase() === 'cloud' ? 'cloud' : 'local';
 const PORT = Number(process.env.PORT) || (MODE === 'cloud' ? 8000 : 8787);
 const HOST = '0.0.0.0';
-const ACCESS_KEY = process.env.NETDISK_CLOUD_KEY || process.env.NETDISK_TOKEN || '';
+let ACCESS_KEY = process.env.NETDISK_CLOUD_KEY || process.env.NETDISK_TOKEN || '';
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const LOCAL_CONFIG_FILE = path.join(__dirname, 'local.config.json');
 const VALID_OPS = new Set(['list', 'upload', 'download', 'rename', 'delete']);
 const OP_ID_RE = /^[a-zA-Z0-9-]{8,80}$/;
 const MAX_JSON_BODY = 64 * 1024;
@@ -445,17 +446,34 @@ async function handle(req, res) {
   await handleStatic(req, res, pathname);
 }
 
+// 本机私有配置（local.config.json，不入库）：存放云端中继地址与访问口令。
+// 环境变量优先；环境变量缺失时读取该文件，便于以系统级进程直接启动本机后端。
+async function loadLocalConfig() {
+  try {
+    const raw = await fsp.readFile(LOCAL_CONFIG_FILE, 'utf8');
+    const cfg = JSON.parse(raw);
+    return cfg && typeof cfg === 'object' ? cfg : {};
+  } catch (err) {
+    return {};
+  }
+}
+
 async function main() {
   if (MODE === 'cloud') {
     relay = new CloudRelay({ dir: path.join(os.tmpdir(), 'netdisk-relay') });
     await relay.init();
   } else {
+    let cloudUrl = String(process.env.NETDISK_CLOUD_URL || '').trim();
+    if (!ACCESS_KEY || !cloudUrl) {
+      const localCfg = await loadLocalConfig();
+      if (!ACCESS_KEY && localCfg.key) ACCESS_KEY = String(localCfg.key);
+      if (!cloudUrl && localCfg.cloudUrl) cloudUrl = String(localCfg.cloudUrl).trim();
+    }
     const dataDir = process.env.NETDISK_DATA_DIR || path.join(__dirname, 'data');
     store = new LocalStore(dataDir);
     await store.init();
     queue = new LocalQueue({ file: path.join(dataDir, 'queue.json'), store });
     await queue.init();
-    const cloudUrl = String(process.env.NETDISK_CLOUD_URL || '').trim();
     if (cloudUrl) {
       bridge = new CloudBridge({ cloudUrl, key: ACCESS_KEY, store });
       bridge.start();

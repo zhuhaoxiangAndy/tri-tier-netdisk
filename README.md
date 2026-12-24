@@ -38,13 +38,18 @@ node server.js
 
 ## 连接云端中继（推荐用法）
 
+线上入口已部署在：<https://37rrz80oppayqq4ys82.traesite.cn>（所有人可见，接口由访问口令保护；口令保存在本机私有的 `local.config.json` 中，不随仓库公开）。
+
 云端部署实例提供公网访问地址。本机启动数据后端并连接中继后，任何设备打开云端地址都能读写你本机的网盘：
 
 ```powershell
 # 方式一：使用启动脚本（自动读取 local.config.json）
 .\scripts\start-local.ps1
 
-# 方式二：手动设置环境变量
+# 方式二：直接启动，server.js 在本机模式下会自动读取项目根目录的 local.config.json
+node server.js
+
+# 方式三：手动用环境变量覆盖
 $env:NETDISK_MODE = "local"
 $env:NETDISK_CLOUD_URL = "https://<云端部署地址>"
 $env:NETDISK_CLOUD_KEY = "云端访问口令"
@@ -59,6 +64,8 @@ node server.js
   "key": "<云端访问口令>"
 }
 ```
+
+换机器迁移时，复制 `data/` 目录并重新填写 `local.config.json`（云端地址不变，口令与云端部署时的 `NETDISK_CLOUD_KEY` 一致）即可继续使用。
 
 打开云端地址后，输入同一个访问口令即可进入网盘；页面右侧的「三级队列」面板会实时显示前端队列、本机后端在线状态与云端队列数量。
 
@@ -116,5 +123,7 @@ scripts/               冒烟测试、备份恢复、本机启动脚本
 ```
 
 ## 云端部署
+
+线上实例：<https://37rrz80oppayqq4ys82.traesite.cn>（站点 ID：`37rrz80oppayqq4ys82`，首次部署 ID：`dep_6b2d852059251b8fcd22d27c`）。
 
 云端运行 `NETDISK_MODE=cloud`，页面与中继接口同源提供；中继临时数据写入实例临时目录，重新部署或实例回收后清空，真正的文件数据只在本机 `data/` 目录。

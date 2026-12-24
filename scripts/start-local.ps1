@@ -2,7 +2,8 @@ param(
   [string]$CloudUrl,
   [string]$Key,
   [int]$Port = 8787,
-  [string]$DataDir
+  [string]$DataDir,
+  [string]$LogFile
 )
 
 # 本机数据后端启动脚本：数据落在 data/ 目录，可选连接云端中继。
@@ -28,4 +29,11 @@ if ($CloudUrl) { Write-Host "[TriDrive] 云端中继地址：$CloudUrl" } else {
 Write-Host "[TriDrive] 本机访问地址：http://127.0.0.1:$Port"
 Write-Host "[TriDrive] 数据目录：$(if ($DataDir) { $DataDir } else { Join-Path $root 'data' })"
 
-node (Join-Path $root 'server.js')
+if ($LogFile) {
+  # 后台常驻模式：把标准输出与错误输出追加写入日志文件
+  $logDir = Split-Path -Parent $LogFile
+  if ($logDir) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
+  & node (Join-Path $root 'server.js') *>> $LogFile
+} else {
+  node (Join-Path $root 'server.js')
+}
